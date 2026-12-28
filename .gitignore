@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+runs/*/ref.pt
+runs/smoke*/
+# pixi environments
+.pixi/*
+!.pixi/config.toml

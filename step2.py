@@ -1,0 +1,66 @@
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+NAME = "Qwen/Qwen2.5-0.5B-Instruct"
+token = AutoTokenizer.from_pretrained(NAME)
+TEXTS = [
+    # Step 1 sentence: its mean should match step 1 (about 0.0065)
+    "Natalia sold 48 clips in April and half as many in May. She sold 72 clips in total.",
+
+    # Plain prose
+    "The quick brown fox jumps over the lazy dog near the riverbank.",
+    "Distributed systems often trade strong consistency for higher availability during network partitions.",
+    
+    # Maths / LaTeX
+    r"The quadratic formula is $x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}$, and $\int_0^\infty e^{-x^2} dx = \frac{\sqrt{\pi}}{2}$.",
+    "If f(x) = 3x^2 + 2x - 5, then f'(x) = 6x + 2 and f'(4) = 26.",
+    
+    # Code
+    "def binary_search(arr, target): return next((i for i, x in enumerate(arr) if x == target), -1)",
+    "SELECT user_id, COUNT(*) AS order_count FROM orders WHERE status = 'shipped' GROUP BY user_id HAVING COUNT(*) > 5;",
+    
+    # Other languages
+    "La inteligencia artificial está transformando la manera en que desarrollamos software.",
+    "東京の地下鉄は世界で最も効率的な交通システムの一つです。"
+]
+
+@torch.no_grad()
+# [positions, vocab]
+def logits(dtype):
+    # load the model
+    model = AutoModelForCausalLM.from_pretrained(NAME, dtype=dtype).cuda().eval()
+    output = []
+    # loop over sentences and return a list of [pos, voc]
+    for sentence in TEXTS:
+       output.append(model(token(sentence, return_tensors="pt").input_ids.cuda()).logits[0].float()) 
+    return output
+
+def kl(ref, cand):
+    logp = torch.nn.functional.log_softmax(ref, 1)
+    logq = torch.nn.functional.log_softmax(cand, 1)
+    value = torch.nn.functional.softmax(ref, 1) * (logp - logq)
+    total = value.sum(dim=-1)
+    return total
+
+def summarize(name, values):
+    mean = values.mean().item() 
+    p99 = torch.quantile(values, 0.99)
+    top = values.max().item()
+    print(f"{name} mean: {mean:.4f} p99: {p99:.4f} max: {top:.4f}")
+
+bf16 = logits(torch.bfloat16)
+fp16 = logits(torch.float16)
+
+# one KL tensor per sentence, kept separate so position 0 is still easy to find
+kls = []
+for r, c in zip(bf16, fp16):
+    kls.append(kl(r, c))
+
+pooled = torch.cat(kls)  # every token from every sentence, in one long tensor
+print("step 1 sentence mean:", kls[0].mean().item())
+print("pooled shape:", pooled.shape)
+summarize("all tokens", pooled)
+
+# drop each sentence's first token, then join
+rest = torch.cat([k[1:] for k in kls])
+summarize("no position 0", rest)

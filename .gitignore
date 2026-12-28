@@ -6,3 +6,4 @@ runs/smoke*/
 .pixi/*
 .pixi/config.toml
 pixi.toml
+CLAUDE.md

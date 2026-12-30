@@ -26,9 +26,9 @@ TEXTS = [
 
 @torch.no_grad()
 # [positions, vocab]
-def logits(dtype):
+def logits(dtype, attn="sdpa"):
     # load the model
-    model = AutoModelForCausalLM.from_pretrained(NAME, dtype=dtype).cuda().eval()
+    model = AutoModelForCausalLM.from_pretrained(NAME, dtype=dtype, attn_implementation=attn).cuda().eval()
     output = []
     # loop over sentences and return a list of [pos, voc]
     for sentence in TEXTS:
@@ -42,25 +42,35 @@ def kl(ref, cand):
     total = value.sum(dim=-1)
     return total
 
+# print mean, p99 and max
 def summarize(name, values):
     mean = values.mean().item() 
     p99 = torch.quantile(values, 0.99)
     top = values.max().item()
-    print(f"{name} mean: {mean:.4f} p99: {p99:.4f} max: {top:.4f}")
+    print(f"{name} mean: {mean:.6f} p99: {p99:.4f} max: {top:.4f}")
 
+fp32 = logits(torch.float32)
 bf16 = logits(torch.bfloat16)
 fp16 = logits(torch.float16)
+eager = logits(torch.bfloat16, "eager")
 
-# one KL tensor per sentence, kept separate so position 0 is still easy to find
-kls = []
-for r, c in zip(bf16, fp16):
-    kls.append(kl(r, c))
+def compare(name, cand):
+    # one KL tensor per sentence, kept separate so position 0 is still easy to find
+    kls = []
+    for r, c in zip(fp32, cand):
+        kls.append(kl(r, c))
+    
+    pooled = torch.cat(kls)  # every token from every sentence, in one long tensor
+    print(f"{name} pooled shape:", pooled.shape)
 
-pooled = torch.cat(kls)  # every token from every sentence, in one long tensor
-print("step 1 sentence mean:", kls[0].mean().item())
-print("pooled shape:", pooled.shape)
-summarize("all tokens", pooled)
+    # only position 0 
+    pos_0 = torch.cat([k[:1] for k in kls])
+    summarize(f"{name} only position 0", pos_0)
+    
+    # drop each sentence's first token, then join
+    rest = torch.cat([k[1:] for k in kls])
+    summarize(f"{name} no position 0", rest)
 
-# drop each sentence's first token, then join
-rest = torch.cat([k[1:] for k in kls])
-summarize("no position 0", rest)
+compare("bf16", bf16)
+compare("fp16", fp16)
+compare("eager", eager)

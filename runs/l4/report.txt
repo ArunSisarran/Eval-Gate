@@ -1,0 +1,41 @@
+
+1319 questions, chunks of 32, reference accuracy 48.4%
+
+Mean badness on the test half (* = over the limit in every test chunk, + = in some)
+                               kl         top1   perplexity       greedy     accuracy    GSM8K
+LIMIT                      0.0140       0.0362       0.0126       0.6276       0.0938
+fp16                      0.0001       0.0057       0.0002       0.0731      -0.0016     48.8%
+bf16                      0.0023       0.0122       0.0077       0.4744+      0.0000     49.7%
+bf16_eager                0.0108       0.0346+      0.0077       0.5298+      0.0031+    49.4%
+bf16_batch4               0.0020       0.0143       0.0066       0.4873       0.0031+    49.5%
+bf16_batch1               0.0017       0.0116       0.0037       0.4579+     -0.0063+    49.6%
+rope_10k                  0.2897*      0.1803*      0.1701*      0.9507*      0.3219*    17.7%   bug
+rope_500k                 0.0099       0.0354+      0.0105+      0.6849+      0.0078     49.5%   bug
+duplicate_layer           0.5361*      0.2406*      0.3318*      0.9730*      0.4562*     3.7%   bug
+crude_quant              17.8576*      1.0000*     17.0224*      1.0000*      0.4922*     0.1%   bug
+temperature               0.0492*      0.0124       0.2730*      0.5136+     -0.0063+    49.8%   bug
+no_template               0.0023       0.0122       0.0077       1.0000*      0.0000+    49.7%   bug
+repetition_penalty        0.0023       0.0122       0.0077       0.9318*      0.0359+    45.4%   bug
+mask_dropped              0.0023       0.0122       0.0077       0.9386*      0.4031*    11.0%   bug
+
+signal                           precision  recall  false alarms
+kl                                    1.00    0.50         0/100
+top1                                  0.94    0.41         4/100
+perplexity                            1.00    0.54         0/100
+greedy                                0.98    0.88         3/100
+accuracy                              0.96    0.54         4/100
+GATE: kl or greedy                    0.98    0.99         3/100
+tied: perplexity or greedy            0.98    1.00         3/100
+
+Unseen bugs: the gate is chosen without the bug, then tested on it
+rope_10k              1.00   kl or greedy
+rope_500k             0.95   kl or greedy
+duplicate_layer       1.00   kl or greedy
+crude_quant           1.00   kl or greedy
+temperature           0.10   greedy
+no_template           1.00   kl or greedy
+repetition_penalty    1.00   kl or greedy
+mask_dropped          1.00   kl or greedy
+average recall        0.88
+
+Block a deployment if kl > 0.0140 or greedy > 0.6276

@@ -1,0 +1,2 @@
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Loading weights:   0%|          | 0/290 [00:00<?, ?it/s]Loading weights:  19%|█▉        | 55/290 [00:00<00:00, 549.84it/s]Loading weights:  59%|█████▉    | 171/290 [00:00<00:00, 888.31it/s]Loading weights:  96%|█████████▌| 279/290 [00:00<00:00, 972.01it/s]Loading weights: 100%|██████████| 290/290 [00:00<00:00, 945.85it/s]

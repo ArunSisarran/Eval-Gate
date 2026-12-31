@@ -1,4 +1,7 @@
 import argparse
+import ast
+import hashlib
+import inspect
 import json
 import os
 import re
@@ -12,6 +15,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 NAME = "Qwen/Qwen2.5-0.5B-Instruct"
 BLOCK = 16
 MAX_NEW = 512
+INSTRUCTION = "\nReason step by step, and put your final answer within \\boxed{}."
 SIGNALS = ["kl", "top1", "perplexity", "greedy", "accuracy"]
 
 
@@ -95,8 +99,8 @@ def final_number(text):
     return float(numbers[-1].replace(",", "")) if numbers else None
 
 
-def chat(tok, question):
-    message = [{"role": "user", "content": question + "\nReason step by step, and put your final answer within \\boxed{}."}]
+def chat(tok, text):
+    message = [{"role": "user", "content": text}]
     return tok.apply_chat_template(message, tokenize=False, add_generation_prompt=True)
 
 
@@ -116,6 +120,7 @@ def score(model, ref_model, tok, texts):
             "kl": kl(ref, cand)[1:].sum().item(),
             "top1": top1(ref, cand)[1:].sum().item(),
             "nll": nll(cand, ids)[1:].sum().item(),
+            "nll_tokens": len(ids) - 2,
         })
     return rows
 
@@ -136,8 +141,19 @@ def generate(model, tok, prompts, penalty=1.0, mask=True):
     return answers
 
 
+def results_folder(out_dir, name):
+    # the hash covers everything that shapes a result, so edited code never reuses old files
+    options = dict(VARIANTS[name])
+    functions = [load, kl, top1, nll, final_number, chat, score, generate, run_variant]
+    if "patch" in options:
+        functions.append(options.pop("patch"))
+    code = [ast.dump(ast.parse(inspect.getsource(f))) for f in functions]
+    key = repr([NAME, BLOCK, MAX_NEW, INSTRUCTION, REFERENCE, options, code])
+    return out_dir / f"{name}-{hashlib.sha256(key.encode()).hexdigest()[:8]}"
+
+
 def run_variant(name, options, questions, out_dir, tok, ref_model):
-    folder = out_dir / name
+    folder = results_folder(out_dir, name)
     folder.mkdir(parents=True, exist_ok=True)
     starts = [s for s in range(0, len(questions), BLOCK) if not (folder / f"{s:05d}.json").exists()]
     if not starts:
@@ -149,10 +165,11 @@ def run_variant(name, options, questions, out_dir, tok, ref_model):
         block = questions[start:start + BLOCK]
         for i in range(0, len(block), size):
             part = block[i:i + size]
-            prompts = [chat(tok, q["question"]) for q in part]
+            texts = [q["question"] + INSTRUCTION for q in part]
+            prompts = [chat(tok, text) for text in texts]
             scores = score(model, ref_model, tok, [p + q["answer"] for p, q in zip(prompts, part)])
             if not options.get("template", True):
-                prompts = [q["question"] for q in part]
+                prompts = texts
             answers = generate(model, tok, prompts, options.get("penalty", 1.0), options.get("mask", True))
             for q, s, ids in zip(part, scores, answers):
                 correct = final_number(tok.decode(ids)) == final_number(q["answer"])
@@ -165,12 +182,13 @@ def run_variant(name, options, questions, out_dir, tok, ref_model):
 
 
 def load_rows(out_dir, name, n):
-    return [row for s in range(0, n, BLOCK) for row in json.loads((out_dir / name / f"{s:05d}.json").read_text())]
+    folder = results_folder(out_dir, name)
+    return [row for s in range(0, n, BLOCK) for row in json.loads((folder / f"{s:05d}.json").read_text())]
 
 
 def badness(ref, cand):
-    def per_token(rows, key):
-        return sum(r[key] for r in rows) / sum(r["tokens"] for r in rows)
+    def per_token(rows, key, count="tokens"):
+        return sum(r[key] for r in rows) / sum(r[count] for r in rows)
 
     def average(values):
         values = list(values)
@@ -179,7 +197,7 @@ def badness(ref, cand):
     return {
         "kl": per_token(cand, "kl"),
         "top1": 1 - per_token(cand, "top1"),
-        "perplexity": abs(per_token(cand, "nll") - per_token(ref, "nll")),
+        "perplexity": abs(per_token(cand, "nll", "nll_tokens") - per_token(ref, "nll", "nll_tokens")),
         "greedy": 1 - average(prefix_match(r["ids"], c["ids"]) for r, c in zip(ref, cand)),
         "accuracy": average(r["correct"] for r in ref) - average(c["correct"] for c in cand),
     }
@@ -189,16 +207,22 @@ def exceeds(value, limit):
     return not value <= limit  # NaN must be blocked
 
 
-def precision_recall(chunks, limits, signals):
+def precision_recall(chunks, limits, signals, bugs=BUGS):
     def blocked(name):
         return [any(exceeds(c[s], limits[s]) for s in signals) for c in chunks[name]]
 
-    caught = sum(sum(blocked(name)) for name in BUGS)
+    caught = sum(sum(blocked(name)) for name in bugs)
     false_alarms = sum(sum(blocked(name)) for name in HEALTHY)
-    bugged = sum(len(chunks[name]) for name in BUGS)
+    bugged = sum(len(chunks[name]) for name in bugs)
     healthy = sum(len(chunks[name]) for name in HEALTHY)
     precision = caught / (caught + false_alarms) if caught + false_alarms else float("nan")
     return precision, caught / bugged, f"{false_alarms}/{healthy}"
+
+
+def best_gates(calibration, limits, bugs=BUGS):
+    sets = [c for k in range(1, len(SIGNALS) + 1) for c in combinations(SIGNALS, k)]
+    rank = {c: (precision_recall(calibration, limits, c, bugs)[1], -len(c)) for c in sets}
+    return [c for c in sets if rank[c] == max(rank.values())]
 
 
 def report(out_dir, n, chunk):
@@ -230,17 +254,28 @@ def report(out_dir, n, chunk):
         print(f"{s:32}{p:10.2f}{r:8.2f}{f:>14}")
 
     # chosen on calibration only, so the test half stays unseen
-    sets = [c for k in range(1, len(SIGNALS) + 1) for c in combinations(SIGNALS, k)]
-    gate = max(sets, key=lambda c: (precision_recall(calibration, limits, c)[1], -len(c)))
+    gate, *ties = best_gates(calibration, limits)
     p, r, f = precision_recall(test, limits, gate)
     print(f"{'GATE: ' + ' or '.join(gate):32}{p:10.2f}{r:8.2f}{f:>14}")
+    for tie in ties:
+        p, r, f = precision_recall(test, limits, tie)
+        print(f"{'tied: ' + ' or '.join(tie):32}{p:10.2f}{r:8.2f}{f:>14}")
+
+    print("\nUnseen bugs: the gate is chosen without the bug, then tested on it")
+    recalls = []
+    for bug in BUGS:
+        unseen = best_gates(calibration, limits, [b for b in BUGS if b != bug])[0]
+        recalls.append(precision_recall(test, limits, unseen, [bug])[1])
+        print(f"{bug:20}{recalls[-1]:6.2f}   {' or '.join(unseen)}")
+    print(f"{'average recall':20}{sum(recalls) / len(recalls):6.2f}")
+
     print("\nBlock a deployment if " + " or ".join(f"{s} > {limits[s]:.4f}" for s in gate))
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--n", type=int, default=64, help="GSM8K questions (the full test set is 1319)")
-    parser.add_argument("--chunk", type=int, default=8, help="questions behind each block/allow decision")
+    parser.add_argument("--chunk", type=int, default=16, help="questions behind each block/allow decision")
     parser.add_argument("--out", type=Path, default=Path("runs/local"))
     parser.add_argument("--only", nargs="+", choices=VARIANTS, help="run just these, with no report (for parallel runs)")
     args = parser.parse_args()
